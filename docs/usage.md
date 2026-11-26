@@ -30,6 +30,12 @@ real time of each image are read from the name; real times are used for every ra
 - Bright-field and fluorescence images may have the same kind of name. They are told apart by their
   brightness (fluorescence images are much darker) and paired in time: each fluorescence image belongs to
   the bright-field image taken less than 60 s before or after it (`MAX_SEGUNDOS`).
+- Two bright-field images of a position taken less than 60 s apart are the same round (a retaken photo): only
+  one is kept. If a position was imaged faster than every ~4 min, both windows shrink with the interval (a quarter
+  of it for repeated photos, half of it for pairing, never below 15 s), so a fast time-lapse is not mistaken for
+  repeated photos (`ventanas` in `generar_stacks.py`).
+- Images that cannot be read (damaged, partially copied) are ignored with a warning, and so are bright-field
+  images whose size differs from the others of their position.
 - With several fluorescence channels (e.g. GFP and PI), give them from the brightest to the dimmest
   (`--fluo GFP PI`, or `FLUO = ['GFP', 'PI']` in the notebook). They are separated by brightness.
 - A fluorescence channel does not need to be imaged at every time point: missing slices are left black

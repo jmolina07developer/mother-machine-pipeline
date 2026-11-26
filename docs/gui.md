@@ -50,15 +50,23 @@ bright-field images are the brightest, and the fluorescence ones are told apart 
   rounds were which: one row per round with its start and end time (e.g. PI from 16:36 to 16:46), and
   optionally that the last fluorescence image of each position is, e.g., PI. The table below shows how many
   images of each fluorescence each position gets. **Save this assignment** writes `Stacks/canal_imagenes.csv`.
-- *Repeated images*: two bright-field images of the same position taken less than 4 minutes apart (a
-  retaken photo, or a photo of another field of the chip). Tick the one to leave out.
-- *Look at the images of a position*: thumbnails of every bright-field image; tick the ones to leave out
+- *Repeated images*: two bright-field images of the same position taken much closer in time than its usual
+  interval (a retaken photo, or a photo of another field of the chip). Tick the one to leave out. With rounds
+  every ≥ 16 min the limit is 4 minutes; with faster rounds it is a quarter of the interval (e.g. 30 s with rounds
+  every 2 min, 15 s with rounds every 40 s), so a fast time-lapse is not listed as repeated photos. Pairs only
+  seconds apart are marked *one is kept automatically*: if you tick none, the pipeline keeps one by itself. With
+  many pairs they are shown in pages, and can be filtered by position.
+- *Look at the images of a position*: thumbnails of every bright-field image (36 per page); tick the ones to leave out
   (out of focus, another field of the chip, a bubble…). Their fluorescence images go with them. The list is
   `Stacks/imagenes_descartadas.csv`.
 
 **2 · Run.** Choose the positions (none = all) and the steps, and press **▶ Start**. The bar shows the step
 and position, and below are the messages of the programs. Steps already done are skipped, so after stopping
-you just press Start again. **Stop after this position** finishes the current position first; **Stop now**
+you just press Start again. An error in one position does not stop the run: it goes on with the others and, at
+the end, a box per problem says **what happened** and **what to do** (the same problem in several positions is
+shown once). If a position takes more than 5 minutes the page says so (the program is alive, some positions are
+slow); if the program stops giving signs of life, or closes without a message, the page says that too and what
+to do. **Stop after this position** finishes the current position first; **Stop now**
 stops immediately (the position that was half done is redone next time).
 
 - *Region used to align*: the chip numbers (usual). Choose **Whole image** when the stage drifts a lot and
@@ -102,6 +110,19 @@ settings file (see the top of that file).
   programs.
 - **The browser does not open:** open <http://localhost:8501> yourself while the small window is open.
 - **"Port 8501 is already in use":** the interface is already open (maybe in another browser window).
-- **A run stops with an error:** the messages are in 2 · Run and in `Stacks/interfaz/registro.txt`.
+- **A run finishes with errors, or stops:** 2 · Run says what happened and what to do; the full messages
+  are in `Stacks/interfaz/registro.txt` (send that file if you need help). The most common ones:
+
+  | Message | What to do |
+  |---|---|
+  | *The program is not allowed to write or read …* | close that file in Excel or Fiji; if the folder is read-only (shared, synced, USB), copy the experiment to a folder of your own |
+  | *The computer ran out of memory* / *closed unexpectedly, without an error message* | close other programs and press Start (finished work is kept); if it repeats at the same position, leave it out |
+  | *The disk is full* | free some space and press Start |
+  | *An image is damaged* / *cannot be read* | copy it again from the microscope computer, or leave it out in 1 · Images |
+  | *… have a different size from the others* | images taken with another camera setting: leave them out |
+  | *A Python package is missing* | run the installer again, then `python check_install.py` |
+  | *This is the results folder (Stacks)* / *the images are in its subfolder …* | press the **Use …** button the page offers |
+- **A page shows "This page could not be shown":** it says why; the technical details (folded) are for whoever
+  maintains the pipeline. The other pages keep working.
 - **The installer fails:** check the internet connection and run it again; otherwise follow
   [INSTALL.md](../INSTALL.md).

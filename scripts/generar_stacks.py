@@ -43,7 +43,11 @@ microscope images:
   (Otsu on the log of the median), from brightest to dimmest in the given order. Each bright-field
   image is paired with the closest image of each fluorescence and one stack per fluorescence is saved,
   all with the same slices as the bright-field one (black and labelled SIN_<FLUO> where missing).
-- Empty images (0 bytes, e.g. a partially copied file) are ignored with a warning.
+- Empty images (0 bytes, e.g. a partially copied file) and images that cannot be read are ignored with a warning;
+  bright-field images with a different size from the others of their position are left out with a warning.
+- Repeated photos: two bright-field images of a position closer than 60 s are one round, but when the position was
+  imaged faster than every ~4 min the window shrinks (a quarter of the usual interval, never below 15 s), so a fast
+  time-lapse is not taken for repeated photos (ventanas).
 
 Usage from the terminal:
     python generar_stacks.py "ruta/a/October/2/Images"
@@ -78,9 +82,62 @@ FRACCION_PI = 0.5      # fluorescence has less than this fraction of the bright-
 MISMO_CAMPO = 25       # px: two near-simultaneous images shifted by less than this are the same field
 AREA_ENCAJE = 0.85     # an image that matches the reference of a neighbouring position this well...
 AREA_VENTAJA = 0.15    # ...and this much better than its own position's belongs to the neighbour (shifted area number)
+REPETIDA_MIN_S = 15    # s: two bright-field images of a position closer than this are always the same round (retaken photo)
+REPETIDA_FRACCION = 0.25  # ...and also if closer than this fraction of the usual interval between rounds (at most MAX_SEGUNDOS):
+                       # with rounds every 15 min, images < 60 s apart are one round; with rounds every 2 min, < 30 s; with
+                       # rounds every 40 s, only < 15 s (a fast time-lapse is not mistaken for repeated photos)
+SOSPECHOSA_MAX_S = 240 # s: the interface asks to check pairs of bright-field images closer than this (see ventanas)
 AREA_SALTO_MAX = 6     # if it matches neither its own position nor the neighbours, jumps of up to ±6 areas are tried
                        # (KAN-TRIM 19/04/2024: one round saved with the number shifted by 4 areas). The whole chip is
                        # not searched: the numbers repeat in each lane (October/22: 05 and 15 show 0100–0115)
+
+
+class ErrorPipeline(Exception):
+    """An error with an explanation for the user: `consejo` says what to do."""
+    def __init__(self, mensaje, consejo=''):
+        super().__init__(mensaje); self.consejo = consejo
+
+
+def intervalo_tipico(horas):
+    """Usual time (s) between consecutive rounds of a position, from the times of its bright-field images: the 75th
+    percentile of the gaps (robust to repeated photos, which give short gaps). NaN with fewer than 4 images."""
+    h = pd.Series(pd.to_datetime(pd.Series(horas))).sort_values()
+    dt = h.diff().dt.total_seconds().dropna().to_numpy()
+    dt = dt[dt > 0]
+    return float(np.percentile(dt, 75)) if len(dt) >= 3 else float('nan')
+
+
+def ventanas(inv_pos, max_seg=MAX_SEGUNDOS):
+    """Time windows (s) for one position, adapted to how often it was imaged:
+    repetidas: two bright-field images closer than this are the same round (one is a retaken photo);
+    pareja: a fluorescence image belongs to a bright-field image if it is closer than this;
+    sospechosas: the interface shows pairs of bright-field images closer than this, to be checked by eye (a retaken
+    photo or a photo of another field): 4 min with rounds every ≥ 16 min, a quarter of the interval with faster rounds.
+    With rounds every ≥ 4 min both are max_seg (60 s, as always); with faster rounds they shrink so that consecutive
+    rounds are not taken for repeated photos, but never below REPETIDA_MIN_S."""
+    bf = inv_pos[inv_pos['canal'] == 'BF'] if 'canal' in inv_pos else inv_pos
+    T = intervalo_tipico(bf['hora']) if len(bf) else float('nan')
+    if not np.isfinite(T):
+        return dict(intervalo=T, repetidas=float(max_seg), pareja=float(max_seg), sospechosas=float(SOSPECHOSA_MAX_S))
+    return dict(intervalo=T, repetidas=float(np.clip(REPETIDA_FRACCION * T, REPETIDA_MIN_S, max_seg)),
+                pareja=float(min(max_seg, max(REPETIDA_MIN_S, 0.5 * T))),
+                sospechosas=float(np.clip(REPETIDA_FRACCION * T, REPETIDA_MIN_S, SOSPECHOSA_MAX_S)))
+
+
+def leer_imagen(ruta):
+    """Reads an image; if it cannot be read, raises ErrorPipeline naming the file."""
+    try:
+        img = tifffile.imread(ruta)
+    except Exception as e:
+        raise ErrorPipeline(f'The image {Path(ruta).name} cannot be read ({type(e).__name__}: {e}).',
+                            'It is probably damaged or was not copied completely. Copy it again from the microscope '
+                            'computer, or leave it out in "1 · Images" (or in Stacks/imagenes_descartadas.csv).') from None
+    if img.ndim != 2:
+        img = np.squeeze(img)
+        if img.ndim != 2:
+            raise ErrorPipeline(f'The image {Path(ruta).name} has {img.ndim} dimensions {img.shape}; one 2-D image per file is expected.',
+                                'Save the microscope images one per file (not as a multi-page or colour TIFF), or leave it out.')
+    return img
 
 
 def inventario(carpeta, fluos=('PI',), progreso=None, medianas=None):
@@ -89,23 +146,39 @@ def inventario(carpeta, fluos=('PI',), progreso=None, medianas=None):
     dimmest, in the given order).
     progreso(i, n): optional function called while the images are read (used by the interface).
     medianas: optional {file name: median} already measured (the images in it are not read again)."""
-    filas, vacias = [], []
+    import logging
+    logging.getLogger('tifffile').setLevel(logging.CRITICAL)     # damaged images are reported below, in plain words
+    filas, vacias, ilegibles = [], [], []
     fs = [f for f in sorted(Path(carpeta).iterdir()) if PATRON.match(f.name)]
     for i, f in enumerate(fs):
         m = PATRON.match(f.name)
         if progreso is not None and i % 25 == 0:
             progreso(i, len(fs))
         med = medianas.get(f.name) if medianas else None
-        if med is None:
+        if med is None or not np.isfinite(med):
             if f.stat().st_size == 0:
                 vacias.append(f.name); continue
-            img = tifffile.memmap(f)
-            med = float(np.median(img[::10, ::10]))
+            try:
+                try:
+                    img = tifffile.memmap(f)
+                except Exception:                            # compressed TIFFs cannot be memory-mapped
+                    img = tifffile.imread(f)
+                img = np.squeeze(img)
+                if img.size == 0:
+                    raise ValueError('empty image')
+                med = float(np.median(img[::10, ::10] if img.ndim == 2 else img))
+                if not np.isfinite(med):
+                    raise ValueError('no valid pixels')
+            except Exception:
+                ilegibles.append(f.name); continue
         filas.append(dict(pos=m.group(1),
                           hora=pd.to_datetime(m.group(2) + m.group(3), format='%y%m%d%H%M%S'),
                           mediana=med, archivo=f.name))
     if vacias:
         print(f'WARNING: {len(vacias)} empty images (0 bytes) are ignored: {vacias[:5]}{" …" if len(vacias) > 5 else ""}')
+    if ilegibles:
+        print(f'WARNING: {len(ilegibles)} images cannot be read (damaged or partially copied) and are ignored: '
+              f'{ilegibles[:5]}{" …" if len(ilegibles) > 5 else ""}')
     inv = pd.DataFrame(filas)
     if inv.empty:
         raise FileNotFoundError(f'No images matching the expected pattern in {carpeta}')
@@ -132,7 +205,9 @@ def inventario(carpeta, fluos=('PI',), progreso=None, medianas=None):
               + ' | cutoffs: ' + ', '.join(f'{np.exp(c):.0f}' for c in cortes))
     elif len(fluos) == 1:
         inv.loc[fl, 'canal'] = 'PI'
-    return inv.sort_values(['pos', 'hora']).reset_index(drop=True), umbral
+    inv = inv.sort_values(['pos', 'hora']).reset_index(drop=True)
+    inv.attrs['ilegibles'] = ilegibles; inv.attrs['vacias'] = vacias
+    return inv, umbral
 
 
 def hay_pi(inv, max_seg=MAX_SEGUNDOS):
@@ -141,9 +216,9 @@ def hay_pi(inv, max_seg=MAX_SEGUNDOS):
     if (inv['canal'] != 'BF').sum() == 0:
         return False
     for _, g in inv.groupby('pos'):
-        g = g.sort_values('hora')
+        g = g.sort_values('hora'); w = ventanas(g, max_seg)['pareja']
         dt = g['hora'].diff().dt.total_seconds().to_numpy(); c = g['canal'].to_numpy()
-        if any(dt[i] < max_seg and c[i] != c[i - 1] for i in range(1, len(g))):
+        if any(dt[i] < w and c[i] != c[i - 1] for i in range(1, len(g))):
             return True
     return False
 
@@ -171,9 +246,10 @@ def separar_series(carpeta, inv_pos, max_seg=MAX_SEGUNDOS, zona=ZONA_NUMEROS, re
     if (inv_pos['canal'] != 'BF').any():
         return [inv_pos]
     dt = inv_pos['hora'].diff().dt.total_seconds().fillna(np.inf).to_numpy()
+    w = ventanas(inv_pos, max_seg)['repetidas']                # adapted to how often the position was imaged
     grupos, cur = [], []
     for i in range(len(inv_pos)):
-        if cur and dt[i] >= max_seg:
+        if cur and dt[i] >= w:
             grupos.append(cur); cur = []
         cur.append(i)
     grupos.append(cur)
@@ -224,7 +300,7 @@ def separar_series(carpeta, inv_pos, max_seg=MAX_SEGUNDOS, zona=ZONA_NUMEROS, re
 
 
 def corregir_areas(carpeta, inv, salida=None, max_seg=MAX_SEGUNDOS, zona=ZONA_NUMEROS, reducir=2, margen=80,
-                   encaje=AREA_ENCAJE, ventaja=AREA_VENTAJA, tiempo_max=None):
+                   encaje=AREA_ENCAJE, ventaja=AREA_VENTAJA, tiempo_max=None, progreso=None):
     """
     Detects images saved with a shifted area number (e.g. a round in which area 11 was saved
     as 10, area 12 as 11...) by comparing the chip numbers of each bright-field image with a
@@ -233,6 +309,7 @@ def corregir_areas(carpeta, inv, salida=None, max_seg=MAX_SEGUNDOS, zona=ZONA_NU
     Returns (corrected inventory, table of changes).
     tiempo_max (s): if given, saves what has been computed so far to areas_comprobacion.csv and raises TimeoutError; when
     called again it resumes where it left off (for computers where a process cannot run for more than a few minutes).
+    progreso(i, n): optional function called while the images are checked (used by the interface).
     """
     import time as _time
     t_ini = _time.time()
@@ -258,7 +335,9 @@ def corregir_areas(carpeta, inv, salida=None, max_seg=MAX_SEGUNDOS, zona=ZONA_NU
         hechos_ya = {f['archivo'] for f in filas}
         resto = previo[~previo.archivo.isin(hechos_ya)] if len(previo) else pd.DataFrame()
         pd.concat([pd.DataFrame(filas), resto], ignore_index=True).to_csv(cache_f, index=False)
-    for r in bf.itertuples():
+    for i_img, r in enumerate(bf.itertuples()):
+        if progreso is not None and i_img % 20 == 0:
+            progreso(i_img, len(bf))
         if tiempo_max and cache_f and _time.time() - t_ini > tiempo_max:
             Path(salida).mkdir(parents=True, exist_ok=True); _guardar_parcial()
             raise TimeoutError(f'corregir_areas: {len(filas)} of {len(bf)} images checked; run again to continue')
@@ -306,7 +385,7 @@ def corregir_areas(carpeta, inv, salida=None, max_seg=MAX_SEGUNDOS, zona=ZONA_NU
         fl = inv[(inv.canal != 'BF') & (inv.pos_original == c['de'])]   # its fluorescence: the closest one
         if len(fl):
             dt = (fl.hora - h).dt.total_seconds().abs()
-            if dt.min() <= max_seg:
+            if dt.min() <= ventanas(inv[inv.pos_original == c['de']], max_seg)['pareja']:
                 j = dt.idxmin(); inv.at[j, 'pos'] = c['a']
                 cambios.append(dict(archivo=inv.at[j, 'archivo'], de=c['de'], a=c['a'], encaje_propia=np.nan, encaje_nueva=np.nan))
     C = pd.DataFrame(cambios)
@@ -318,15 +397,19 @@ def corregir_areas(carpeta, inv, salida=None, max_seg=MAX_SEGUNDOS, zona=ZONA_NU
     return inv.sort_values(['pos', 'hora']).reset_index(drop=True), C
 
 
-def quitar_bf_repetidos(inv_pos, max_seg=MAX_SEGUNDOS):
+def quitar_bf_repetidos(inv_pos, max_seg=None):
     """
     Two (or more) bright-field images of the same position less than max_seg apart: only one is the image of that round.
+    max_seg=None: adapted to how often the position was imaged (ventanas: 60 s with rounds every ≥ 4 min, down to 15 s
+    with fast time-lapses).
     The one kept is the one with fluorescence less than max_seg away and, among those, the one that best matches the chip
     numbers of its area (q_area, from corregir_areas); on a tie, the first one. This keeps out both an image of another
     field taken just before (October/22, area 21: images of another site on the chip seconds before the good one) and an
     image that should have been a fluorescence image and came out in bright field. Returns (inventory without the extra images, extra images).
     """
     inv_pos = inv_pos.sort_values('hora').reset_index(drop=True)
+    v = ventanas(inv_pos); w_par = v['pareja']
+    max_seg = v['repetidas'] if max_seg is None else max_seg
     bf = inv_pos[inv_pos.canal == 'BF']; fl = inv_pos[inv_pos.canal != 'BF']
     grupos, cur, ultimo = [], [], None
     for k, h in bf.hora.items():
@@ -341,7 +424,7 @@ def quitar_bf_repetidos(inv_pos, max_seg=MAX_SEGUNDOS):
         duenos = set()                                      # each nearby fluorescence image belongs to its closest bright-field image
         for h_fl in fl.hora:
             dt = (horas - h_fl).dt.total_seconds().abs()
-            if dt.min() <= max_seg: duenos.add(dt.idxmin())
+            if dt.min() <= w_par: duenos.add(dt.idxmin())
         def clave(k):
             q = inv_pos.at[k, 'q_area'] if 'q_area' in inv_pos and inv_pos.at[k, 'q_area'] == inv_pos.at[k, 'q_area'] else -1.0
             return (k in duenos, round(q, 2), -g.index(k))
@@ -350,16 +433,19 @@ def quitar_bf_repetidos(inv_pos, max_seg=MAX_SEGUNDOS):
     return inv_pos.drop(index=fuera).reset_index(drop=True), inv_pos.archivo[fuera].tolist()
 
 
-def emparejar(inv_pos, max_seg=MAX_SEGUNDOS, fluos=('PI',)):
+def emparejar(inv_pos, max_seg=None, fluos=('PI',)):
     """Pairs each BF with the closest-in-time, not yet used image of each fluorescence.
     With a single fluorescence the columns are called archivo_PI / dt_BF_PI_s (as always); with several,
-    archivo_<FLUO> / dt_BF_<FLUO>_s."""
-    inv_pos, quitadas = quitar_bf_repetidos(inv_pos, max_seg)
+    archivo_<FLUO> / dt_BF_<FLUO>_s. max_seg=None: time windows adapted to how often the position was imaged
+    (ventanas); a number: that window for both pairing and repeated photos (the old behaviour)."""
+    v = ventanas(inv_pos)
+    rep_s, par_s = (v['repetidas'], v['pareja']) if max_seg is None else (max_seg, max_seg)
+    inv_pos, quitadas = quitar_bf_repetidos(inv_pos, rep_s)
     if len(fluos) > 1:
         P = None; sobr_tot = []; rep_tot = quitadas
         for f in fluos:
             sub = inv_pos[inv_pos.canal.isin(['BF', f])].copy(); sub.loc[sub.canal == f, 'canal'] = 'PI'
-            Pf, sobr, rep_ = _emparejar_uno(sub, max_seg, descartar_extra=False)
+            Pf, sobr, rep_ = _emparejar_uno(sub, par_s, descartar_extra=False, repetidas=rep_s)
             Pf = Pf.rename(columns={'archivo_PI': f'archivo_{f}', 'dt_BF_PI_s': f'dt_BF_{f}_s'})
             P = Pf if P is None else P.merge(Pf[['archivo_BF', f'archivo_{f}', f'dt_BF_{f}_s']], on='archivo_BF')
             sobr_tot += sobr
@@ -368,7 +454,7 @@ def emparejar(inv_pos, max_seg=MAX_SEGUNDOS, fluos=('PI',)):
         return P, sobr_tot, rep_tot + extra
     # a single fluorescence: whatever its name (PI, GFP… e.g. in canal_imagenes.csv), here it is 'PI'
     inv_pos = inv_pos.assign(canal=np.where(inv_pos.canal == 'BF', 'BF', 'PI'))
-    P, sobr, rep_ = _emparejar_uno(inv_pos, max_seg)
+    P, sobr, rep_ = _emparejar_uno(inv_pos, par_s, repetidas=rep_s)
     return P, sobr, quitadas + rep_
 
 
@@ -386,14 +472,15 @@ def _descartar_extra(P, con_fluo):
     return P[~extra].reset_index(drop=True), P.archivo_BF[extra].tolist()
 
 
-def _emparejar_uno(inv_pos, max_seg=MAX_SEGUNDOS, descartar_extra=True):
+def _emparejar_uno(inv_pos, max_seg=MAX_SEGUNDOS, descartar_extra=True, repetidas=None):
+    repetidas = max_seg if repetidas is None else repetidas
     bf = inv_pos[inv_pos.canal == 'BF'].reset_index(drop=True)
     pi = inv_pos[inv_pos.canal == 'PI'].reset_index(drop=True)
     # Two BF images a few seconds apart: the second one should have been the PI image and came out in bright field.
     # The first one is kept and the second one is discarded.
     repetidos, ultimo = [], None
     for k, h in bf['hora'].items():
-        if ultimo is not None and (h - ultimo).total_seconds() < max_seg:
+        if ultimo is not None and (h - ultimo).total_seconds() < repetidas:
             repetidos.append(k)
         else:
             ultimo = h
@@ -452,6 +539,55 @@ def a_8bits(stack, percentiles=(0.1, 99.9)):
     return np.round(out).astype(np.uint8), float(lo), float(hi)
 
 
+def _leer_pares(carpeta, pares, columnas_fluo, pos):
+    """Reads the bright-field images of the paired table and their fluorescence. Bright-field images that cannot be
+    read, or that have a different size from most of the others, are left out (with their fluorescence) with a
+    warning; a fluorescence image that cannot be read or has another size is left black (SIN_...). Returns
+    (pares without the bad rows, BF stack, {column: fluorescence stack}, list of warnings)."""
+    carpeta = Path(carpeta); avisos_ = []; imgs, malas = [], []
+    pares = pares.reset_index(drop=True).copy()
+    for k, f in enumerate(pares.archivo_BF):
+        try:
+            imgs.append(leer_imagen(carpeta / f))
+        except ErrorPipeline as e:
+            avisos_.append(str(e)); malas.append(k); imgs.append(None)
+    formas = pd.Series([im.shape for im in imgs if im is not None])
+    if formas.empty:
+        raise ErrorPipeline(f'Position {pos}: none of its bright-field images can be read.',
+                            'Check that the image files are complete TIFF files (copy them again from the microscope computer).')
+    forma = formas.mode().iloc[0]
+    for k, im in enumerate(imgs):
+        if im is not None and im.shape != forma:
+            avisos_.append(f'{pares.archivo_BF.iloc[k]} is {im.shape[1]}×{im.shape[0]} px while the others are '
+                           f'{forma[1]}×{forma[0]} px: left out'); malas.append(k)
+    n_ileg = sum(im is None for im in imgs); n_tam = len(malas) - n_ileg
+    if malas:
+        buenas = [k for k in range(len(pares)) if k not in set(malas)]
+        pares = pares.iloc[buenas].reset_index(drop=True); imgs = [imgs[k] for k in buenas]
+    if len(pares) < 2:
+        por = ', '.join(x for x in [f'{n_ileg} cannot be read' if n_ileg else '',
+                                    f'{n_tam} have a different size from the others' if n_tam else ''] if x)
+        raise ErrorPipeline(f'Position {pos}: only {len(pares)} usable bright-field image(s)' + (f' ({por})' if por else '') + '.',
+                            'Check its images in "1 · Images": a position needs readable images, all of the same size '
+                            '(same camera settings).')
+    bf = np.stack(imgs); fl = {}
+    for col in columnas_fluo:
+        st_ = np.zeros_like(bf)
+        for i, a in enumerate(pares[col]):
+            if not a: continue
+            try:
+                im = leer_imagen(carpeta / a)
+            except ErrorPipeline as e:
+                avisos_.append(str(e) + ' (left black)'); pares.at[i, col] = ''; continue
+            if im.shape != bf.shape[1:]:
+                avisos_.append(f'{a} has a different size from the bright field: left black'); pares.at[i, col] = ''; continue
+            st_[i] = im
+        fl[col] = st_
+    for a in avisos_:
+        print(f'   WARNING {pos}: {a}', flush=True)
+    return pares, bf, fl, avisos_
+
+
 def generar_posicion(carpeta, inv_pos, salida, alinear=True, zona=ZONA_NUMEROS, margen=MARGEN_STACKS,
                      bf_8bits=True, solo_bf=False, fluo='PI'):
     fluos = [fluo] if isinstance(fluo, str) else list(fluo)
@@ -463,11 +599,8 @@ def generar_posicion(carpeta, inv_pos, salida, alinear=True, zona=ZONA_NUMEROS, 
     base = f'{pos}-{fecha}'
 
     pares, sobrantes, bf_repetidos = emparejar(inv_pos)
-    bf = np.stack([tifffile.imread(carpeta / f) for f in pares.archivo_BF])
-    pi = np.zeros_like(bf)
-    for i, f in enumerate(pares.archivo_PI):
-        if f:
-            pi[i] = tifffile.imread(carpeta / f)
+    pares, bf, fls, _ = _leer_pares(carpeta, pares, [] if solo_bf else ['archivo_PI'], pos)
+    pi = fls.get('archivo_PI', np.zeros_like(bf))
     etiquetas_bf = list(pares.archivo_BF)
     etiquetas_pi = [f if f else f'SIN_PI ({b})' for f, b in zip(pares.archivo_PI, pares.archivo_BF)]
 
@@ -516,7 +649,7 @@ def generar_posicion(carpeta, inv_pos, salida, alinear=True, zona=ZONA_NUMEROS, 
     if sin_pi:
         msg += f' | {sin_pi} without PI (slices {registro.slice[registro.archivo_PI == ""].tolist()})'
     if sobrantes:
-        msg += f' | unpaired PI images discarded: {sobrantes}'
+        msg += f' | unpaired fluorescence images discarded: {sobrantes}'
     if bf_repetidos:
         msg += f' | repeated BF images discarded: {bf_repetidos}'
     if alinear:
@@ -535,13 +668,9 @@ def _generar_posicion_varias(carpeta, inv_pos, salida, alinear, zona, margen, bf
     pos = inv_pos['pos'].iloc[0]
     base = f'{pos}-{inv_pos["hora"].iloc[0].strftime("%d%m%Y")}'
     pares, sobrantes, bf_repetidos = emparejar(inv_pos, fluos=fluos)
-    bf = np.stack([tifffile.imread(carpeta / f) for f in pares.archivo_BF])
-    fl, etiquetas = {}, {'BF': list(pares.archivo_BF)}
+    pares, bf, fls, _ = _leer_pares(carpeta, pares, [f'archivo_{f}' for f in fluos], pos)
+    fl, etiquetas = {f: fls[f'archivo_{f}'] for f in fluos}, {'BF': list(pares.archivo_BF)}
     for f in fluos:
-        st = np.zeros_like(bf)
-        for i, a in enumerate(pares[f'archivo_{f}']):
-            if a: st[i] = tifffile.imread(carpeta / a)
-        fl[f] = st
         etiquetas[f] = [a if a else f'SIN_{f} ({b})' for a, b in zip(pares[f'archivo_{f}'], pares.archivo_BF)]
     registro = pares.copy(); registro.insert(0, 'slice', np.arange(1, len(pares) + 1))
     dudosos = []

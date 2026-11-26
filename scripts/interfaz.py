@@ -11,9 +11,12 @@ Everything it does can also be done with the programs or the notebook; it writes
 """
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -24,12 +27,14 @@ import streamlit as st
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import generar_stacks as GS  # noqa: E402
+import ejecutar_pipeline as EP  # noqa: E402  (explanations of the errors)
 
 st.set_page_config(page_title='Mother machine pipeline', page_icon='🔬', layout='wide')
 RECIENTES = Path.home() / '.mother_machine_interfaz.json'
 PASOS = [('stacks', '1. Aligned stacks'), ('canales', '2. Channels'), ('celulas', '3. Cells and lineage'),
          ('cajas', '4. Boxes on the stacks'), ('resumen', '5. Summary table'), ('excel', "6. Mothers' Excel"),
          ('fluorescencia', '7. Fluorescence')]
+POR_PAGINA_PARES, POR_PAGINA_IMG = 12, 36   # repeated pairs / thumbnails shown at once (more: pages)
 
 
 # ---------------------------------------------------------------------------------------------- helpers
@@ -40,9 +45,43 @@ def leer_json(f, defecto=None):
         return {} if defecto is None else defecto
 
 
-def escribir_json(f, d):
-    Path(f).parent.mkdir(parents=True, exist_ok=True)
-    Path(f).write_text(json.dumps(d, indent=1))
+def escribir_json(f, d, seguro=False):
+    """Writes a settings file; seguro=True: if it cannot be written, nothing happens (the error is shown elsewhere)."""
+    try:
+        Path(f).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(f).with_suffix('.tmp'); tmp.write_text(json.dumps(d, indent=1)); tmp.replace(f)
+    except Exception:
+        if not seguro:
+            raise
+
+
+def mostrar_error(e, titulo='Something went wrong'):
+    """An error in plain words (what happened / what to do), with the technical details folded."""
+    que, consejo = EP.explicar(e)
+    st.error(f'**{titulo}:** {que}\n\n**What to do:** {consejo}')
+    with st.expander('Technical details (for whoever maintains the pipeline)'):
+        st.code(''.join(traceback.format_exception(e)), language=None)
+
+
+def no_se_puede_escribir(carpeta):
+    """None if files can be written in carpeta (it is created if needed); otherwise the exception."""
+    try:
+        Path(carpeta).mkdir(parents=True, exist_ok=True)
+        prueba = Path(carpeta) / f'.prueba_{os.getpid()}'; prueba.write_text('x'); prueba.unlink()
+        return None
+    except Exception as e:
+        return e
+
+
+def paginar(n, por_pagina, clave):
+    """Page selector when there are more than por_pagina items; returns the slice to show."""
+    if n <= por_pagina:
+        return slice(0, n)
+    paginas = (n + por_pagina - 1) // por_pagina
+    k = st.selectbox(f'Page (of {paginas}; {por_pagina} at a time — save your choices before changing page)',
+                     range(paginas), key=clave,
+                     format_func=lambda i: f'{i + 1}: items {i * por_pagina + 1}–{min(n, (i + 1) * por_pagina)} of {n}')
+    return slice(k * por_pagina, min(n, (k + 1) * por_pagina))
 
 
 def abrir(ruta):
@@ -122,6 +161,15 @@ def miniatura(ruta, mtime, ancho=300, pagina=None, rgb=False):
     return np.asarray(im.resize((ancho, h)))
 
 
+def ver_miniatura(col, ruta, ancho, caption, pagina=None, rgb=False):
+    """Shows a thumbnail; if the image cannot be read, a short message instead of an error."""
+    ruta = Path(ruta)
+    try:
+        col.image(miniatura(str(ruta), ruta.stat().st_mtime, ancho, pagina, rgb), caption=caption)
+    except Exception as e:
+        col.warning(f'{ruta.name} cannot be shown ({type(e).__name__}): it may be damaged, or still being copied.')
+
+
 def n_paginas(ruta):
     import tifffile
     with tifffile.TiffFile(ruta) as tf:
@@ -152,7 +200,7 @@ def inventario(imagenes, stacks, fluos):
             f.parent.mkdir(parents=True, exist_ok=True); inv[['archivo', 'mediana']].to_csv(f, index=False)
         except Exception:
             pass
-    return inv, umbral
+    return inv, umbral, list(inv.attrs.get('ilegibles', []))
 
 
 def posiciones_de(imagenes):
@@ -172,14 +220,16 @@ def clave_carpeta(carpeta):
 
 
 def duenios_fluo(inv):
-    """For each bright-field image, the fluorescence images that belong to it (same position, < 60 s)."""
+    """For each bright-field image, the fluorescence images that belong to it (same position, closer than the
+    pairing window of the position: 60 s, less if the position was imaged very often)."""
     bf = inv[inv.canal == 'BF']; fl = inv[inv.canal != 'BF']; d = {}
     for p, g in fl.groupby('pos'):
         b = bf[bf.pos == p]
         if b.empty: continue
+        w = GS.ventanas(inv[inv.pos == p])['pareja']
         for _, f in g.iterrows():
             dt = (b.hora - f.hora).dt.total_seconds().abs()
-            if dt.min() <= GS.MAX_SEGUNDOS:
+            if dt.min() <= w:
                 d.setdefault(b.archivo[dt.idxmin()], []).append(f.archivo)
     return d
 
@@ -187,7 +237,15 @@ def duenios_fluo(inv):
 def leer_descartadas(stacks):
     f = stacks / 'imagenes_descartadas.csv'
     if f.exists():
-        t = pd.read_csv(f, dtype=str).fillna('')
+        try:
+            t = pd.read_csv(f, dtype=str).fillna('')
+        except Exception as e:
+            st.warning(f'Stacks/imagenes_descartadas.csv cannot be read ({type(e).__name__}): it is ignored. If you '
+                       'edited it in Excel, save it again as CSV (comma separated) with the columns archivo, motivo.')
+            return {}
+        if 'archivo' not in t:
+            st.warning('Stacks/imagenes_descartadas.csv has no column "archivo": it is ignored.')
+            return {}
         return dict(zip(t.archivo, t.get('motivo', [''] * len(t))))
     return {}
 
@@ -229,7 +287,10 @@ if st.sidebar.button('📂 Choose the images folder…', help='Choose the folder
         st.session_state.pop('campo_carpeta', None)
 carpeta = st.sidebar.text_input('Images folder of the experiment', value=st.session_state.carpeta, key='campo_carpeta',
                                 help='The folder with all the .tif images of one experiment (all positions and times). '
-                                     'The results go to the folder Stacks next to it.')
+                                     'The results go to the folder Stacks next to it. You can paste the path.')
+carpeta = carpeta.strip().strip('"').strip("'").strip()          # a pasted path often comes with quotes
+if carpeta.startswith('file://'):
+    carpeta = carpeta[7:]
 st.session_state.carpeta = carpeta
 rec = leer_json(RECIENTES, {'recientes': []}).get('recientes', [])
 if rec:
@@ -238,19 +299,35 @@ if rec:
         st.session_state.carpeta = elegida; st.session_state.pop('campo_carpeta', None); st.rerun()
 
 IMAGENES = Path(carpeta).expanduser() if carpeta else None
-if not IMAGENES or not IMAGENES.is_dir():
+problema = None
+if IMAGENES:
+    try:
+        EP.comprobar_carpeta(IMAGENES)
+    except EP.ErrorPipeline as e:
+        problema = e
+    except Exception as e:                                         # e.g. no permission to list the folder
+        problema = EP.ErrorPipeline(*EP.explicar(e))
+if not IMAGENES or problema:
     st.title('Mother machine pipeline')
-    st.info('Choose the folder with the images of an experiment in the panel on the left (**Browse…**). '
+    st.info('Choose the folder with the images of an experiment in the panel on the left (**Choose the images folder…**). '
             'The images must be named `<position>_<yymmdd>_<hhmmss>_anything.tif`, e.g. '
             '`04_260925_103958_Regrowth_BF_00300_.tif`; the results are written to the folder `Stacks` next to it.')
-    if carpeta:
-        st.error(f'The folder {carpeta} does not exist.')
+    if problema:
+        st.error(f'**{problema}**\n\n{problema.consejo}')
+        sug = getattr(problema, 'sugerida', None)
+        if sug and st.button(f'Use {sug}', type='primary'):
+            st.session_state.carpeta = sug; st.session_state.pop('campo_carpeta', None); st.rerun()
     st.stop()
 recordar(str(IMAGENES))
 STACKS = IMAGENES.parent / 'Stacks'; CANALES = STACKS / 'Canales'; LINAJE = STACKS / 'Linaje'; INTERFAZ = STACKS / 'interfaz'
 AJUSTES = INTERFAZ / 'ajustes_interfaz.json'
 aj = leer_json(AJUSTES, {})
 st.sidebar.caption(f'Results: `{STACKS}`')
+SIN_ESCRITURA = no_se_puede_escribir(INTERFAZ)
+if SIN_ESCRITURA is not None:
+    st.sidebar.error('The results folder cannot be written here (' + EP.explicar(SIN_ESCRITURA)[0] + ') You can look at '
+                     'the images, but not run the pipeline: copy the experiment to a folder of your own (not read-only, '
+                     'not a USB stick being removed) and choose it again.')
 if st.sidebar.button('Open the results folder', disabled=not STACKS.exists()):
     abrir(STACKS)
 st.sidebar.divider()
@@ -261,27 +338,32 @@ fluo_txt = st.sidebar.text_input('Fluorescence names, from the brightest to the 
                                  'apart by brightness, or by time in 1 · Images if they are equally bright.')
 FLUOS = [f.strip() for f in fluo_txt.replace(';', ',').split(',') if f.strip()] or ['PI']
 if aj.get('fluo') != fluo_txt or aj.get('solo_bf') != solo_bf:
-    aj.update(fluo=fluo_txt, solo_bf=solo_bf); escribir_json(AJUSTES, aj)
+    aj.update(fluo=fluo_txt, solo_bf=solo_bf); escribir_json(AJUSTES, aj, seguro=True)
 
 st.sidebar.divider()
 PAGINAS = ['1 · Images', '2 · Run', '3 · Check alignment', '4 · Results', 'Help']
 PAGINA = st.sidebar.radio('Go to', PAGINAS, key='pagina')
 
 # ---------------------------------------------------------------------------------------------- 1. images
-if PAGINA == '1 · Images':
+def pagina_imagenes():
     st.header('Images of the experiment')
     with st.spinner('Loading…'):
         try:
-            inv, umbral = inventario(IMAGENES, STACKS, tuple(FLUOS))
+            inv, umbral, ilegibles = inventario(IMAGENES, STACKS, tuple(FLUOS))
         except FileNotFoundError:
-            inv = pd.DataFrame()
+            inv, ilegibles = pd.DataFrame(), []
     todas = sorted(p.name for p in IMAGENES.glob('*.tif*'))
+    if ilegibles:
+        st.warning(f'{len(ilegibles)} image{"s" if len(ilegibles) > 1 else ""} cannot be read (damaged or not completely '
+                   'copied) and will be ignored: ' + ', '.join(ilegibles[:6]) + (' …' if len(ilegibles) > 6 else '')
+                   + '. Copy them again from the microscope computer if you need them.')
     if inv.empty:
         st.error(f'There are {len(todas)} .tif files but none has the expected name '
                  '(`<position>_<yymmdd>_<hhmmss>_anything.tif`). Examples: ' + ', '.join(todas[:3]))
         st.stop()
-    if len(inv) < len(todas):
-        st.warning(f'{len(todas) - len(inv)} of {len(todas)} files do not have the expected name and are ignored.')
+    raros = len(todas) - len(inv) - len(ilegibles)
+    if raros > 0:
+        st.warning(f'{raros} of {len(todas)} files do not have the expected name and are ignored.')
     inv_auto = inv.copy()
     if solo_bf:
         inv['canal'] = 'BF'
@@ -361,30 +443,51 @@ if PAGINA == '1 · Images':
 
     st.subheader('Repeated images')
     bf = inv[(inv.canal == 'BF')].sort_values(['pos', 'hora'])
-    pares = []
+    pares, rapidas = [], {}
     for p, g in bf.groupby('pos'):
+        v = GS.ventanas(inv[inv.pos == p])            # windows adapted to how often this position was imaged
+        if np.isfinite(v['intervalo']) and v['repetidas'] < GS.MAX_SEGUNDOS:      # rounds faster than every ~4 min
+            rapidas[p] = v
         g = g.reset_index(drop=True); dt = g.hora.diff().dt.total_seconds()
-        for i in np.where(dt < 240)[0]:
-            pares.append((p, g.loc[i - 1], g.loc[i]))
+        for i in np.where(dt < v['sospechosas'])[0]:
+            pares.append((p, g.loc[i - 1], g.loc[i], dt[i], dt[i] < v['repetidas']))
     duenio = duenios_fluo(inv)
+    if rapidas:
+        ej = next(iter(rapidas.values()))
+        st.caption(f'{len(rapidas)} position{"s were" if len(rapidas) > 1 else " was"} imaged often (e.g. every '
+                   f'{ej["intervalo"]:.0f} s): there, only images taken less than {ej["sospechosas"]:.0f} s apart count as '
+                   'repeated, so consecutive frames of a fast time-lapse are not taken for repeated photos.')
     if not pares:
-        st.write('No position has two bright-field images taken less than 4 minutes apart.')
+        st.write('No position has two bright-field images taken suspiciously close in time.')
     else:
-        st.write(f'{len(pares)} times a position has two bright-field images less than 4 minutes apart: a retaken '
-                 'photo or a photo of another field of the chip. Tick the one to leave out (its fluorescence goes with it).')
+        n_auto = sum(x[4] for x in pares)
+        st.write(f'{len(pares)} times a position has two bright-field images much closer in time than its usual interval '
+                 '(less than 4 min with rounds every ≥ 16 min): a retaken photo or a photo of another field of the chip. '
+                 'Tick the one to leave out (its fluorescence goes with it).'
+                 + (f' In {n_auto} of them the two are only seconds apart: if you tick none, the pipeline keeps one by '
+                    'itself.' if n_auto else ''))
+        pos_rep = sorted({x[0] for x in pares})
+        if len(pos_rep) > 1:
+            filtro = st.selectbox('Show the pairs of', ['all positions'] + pos_rep, key='rep_pos',
+                                  format_func=lambda x: x if x == 'all positions' else f'position {x}')
+            if filtro != 'all positions':
+                pares = [x for x in pares if x[0] == filtro]
         nuevo_desc = dict(desc)
-        for p, a1, a2 in pares:
+        for p, a1, a2, dt_, auto in pares[paginar(len(pares), POR_PAGINA_PARES, 'rep_pag')]:
             cols = st.columns([1, 2, 2])
-            cols[0].markdown(f'**Position {p}**  \n{a1.hora:%H:%M:%S} / {a2.hora:%H:%M:%S}')
+            cols[0].markdown(f'**Position {p}**  \n{a1.hora:%H:%M:%S} / {a2.hora:%H:%M:%S}  \n{dt_:.0f} s apart'
+                             + ('  \n*(one is kept automatically)*' if auto else ''))
             for col, x in zip(cols[1:], (a1, a2)):
-                col.image(miniatura(str(IMAGENES / x.archivo), (IMAGENES / x.archivo).stat().st_mtime, 360),
-                          caption=f'{x.archivo}')
+                ver_miniatura(col, IMAGENES / x.archivo, 360, x.archivo)
                 fuera = col.checkbox('Leave out', value=x.archivo in desc, key=f'rep_{x.archivo}')
                 for a in [x.archivo] + duenio.get(x.archivo, []):
                     if fuera: nuevo_desc.setdefault(a, 'repeated image (chosen in the interface)')
                     else: nuevo_desc.pop(a, None)
         if nuevo_desc != desc and st.button('Save the repeated images to leave out', type='primary'):
-            red = guardar_descartadas(STACKS, nuevo_desc)
+            try:
+                red = guardar_descartadas(STACKS, nuevo_desc)
+            except Exception as e:
+                mostrar_error(e, 'Could not save the list of images to leave out'); return
             st.success('Saved.' + (f' The stacks of positions {", ".join(red)} will be redone in step 1.' if red else ''))
             st.rerun()
 
@@ -394,28 +497,33 @@ if PAGINA == '1 · Images':
     st.caption(f'{len(g)} bright-field images. Tick an image to leave it out (out of focus, another field of the chip, '
                'bubble…), together with its fluorescence image.')
     nuevo_desc = dict(desc); ncol = 6
-    for i0 in range(0, len(g), ncol):
+    trozo = paginar(len(g), POR_PAGINA_IMG, f'img_pag_{pos_sel}')
+    for i0 in range(trozo.start, trozo.stop, ncol):
         cols = st.columns(ncol)
-        for col, (_, x) in zip(cols, g.iloc[i0:i0 + ncol].iterrows()):
-            f = IMAGENES / x.archivo
-            col.image(miniatura(str(f), f.stat().st_mtime, 240), caption=f'{_ + 1}. {x.hora:%H:%M:%S}')
+        for col, (_, x) in zip(cols, g.iloc[i0:min(i0 + ncol, trozo.stop)].iterrows()):
+            ver_miniatura(col, IMAGENES / x.archivo, 240, f'{_ + 1}. {x.hora:%H:%M:%S}')
             fuera = col.checkbox('Leave out', value=x.archivo in desc, key=f'img_{x.archivo}')
             for a in [x.archivo] + duenio.get(x.archivo, []):
                 if fuera: nuevo_desc.setdefault(a, 'left out in the interface')
                 else: nuevo_desc.pop(a, None)
     if nuevo_desc != desc:
         if st.button(f'Save the images to leave out ({len(nuevo_desc)} in total)', type='primary', key='guardar_img'):
-            red = guardar_descartadas(STACKS, nuevo_desc)
+            try:
+                red = guardar_descartadas(STACKS, nuevo_desc)
+            except Exception as e:
+                mostrar_error(e, 'Could not save the list of images to leave out'); return
             st.success('Saved in Stacks/imagenes_descartadas.csv.' +
                        (f' The stacks of positions {", ".join(red)} will be redone in step 1.' if red else ''))
             st.rerun()
 
 # ---------------------------------------------------------------------------------------------- 2. run
-if PAGINA == '2 · Run':
+def pagina_ejecutar():
     st.header('Run the pipeline')
     proc = leer_json(INTERFAZ / 'proceso.json', {})
     estado = leer_json(INTERFAZ / 'estado.json', {})
     activo = vivo(proc.get('pid')) and estado.get('estado', 'en marcha') == 'en marcha'
+    if SIN_ESCRITURA is not None:
+        st.error('The pipeline cannot run because the results folder cannot be written (see the panel on the left).')
     posiciones = posiciones_de(IMAGENES)
     c1, c2 = st.columns([2, 1])
     with c1:
@@ -446,24 +554,38 @@ if PAGINA == '2 · Run':
             st.warning(f'Positions {", ".join(conzip)} have boxes corrected by hand: after redoing the stack the channels '
                        'may move, check them in Fiji.')
     b1, b2, b3 = st.columns(3)
-    if b1.button('▶ Start', type='primary', disabled=activo, width='stretch'):
+    libre = None
+    try:
+        libre = shutil.disk_usage(STACKS if STACKS.exists() else STACKS.parent).free
+    except OSError:
+        pass
+    if libre is not None and libre < 2e9:
+        st.warning(f'Only {libre / 1e9:.1f} GB free on the disk of the experiment: the results may not fit.')
+    if b1.button('▶ Start', type='primary', disabled=activo or SIN_ESCRITURA is not None, width='stretch'):
         if not any(pasos.values()):
             st.error('Choose at least one step.')
+        elif libre is not None and libre < 300e6:
+            st.error(f'There is almost no free space on the disk ({libre / 1e6:.0f} MB). Free some space first.')
         else:
             cfg = dict(carpeta_imagenes=str(IMAGENES), posiciones=sel or None, solo_bf=True if solo_bf else None,
                        fluo=FLUOS, rehacer=rehacer, pasos=pasos, zona=zona, margen=int(margen))
             aj.update(posiciones=sel, pasos=pasos, zona=zona, margen=int(margen)); escribir_json(AJUSTES, aj)
             escribir_json(INTERFAZ / 'ajustes.json', cfg)
             if (INTERFAZ / 'parar').exists(): (INTERFAZ / 'parar').unlink()
-            log = open(INTERFAZ / 'registro.txt', 'w', encoding='utf-8')
-            log.write(f'Started {datetime.now():%Y-%m-%d %H:%M:%S}\n'); log.flush()
-            kw = dict(creationflags=0x08000000) if sys.platform.startswith('win') else dict(start_new_session=True)
-            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1', MPLBACKEND='Agg')
-            p = subprocess.Popen([sys.executable, '-u', str(SCRIPTS / 'ejecutar_pipeline.py'), str(INTERFAZ / 'ajustes.json')],
-                                 stdout=log, stderr=subprocess.STDOUT, cwd=str(SCRIPTS), env=env, **kw)
-            escribir_json(INTERFAZ / 'proceso.json', dict(pid=p.pid, inicio=time.time()))
-            escribir_json(INTERFAZ / 'estado.json', dict(estado='en marcha', inicio=time.time(), nombre_paso='Starting…'))
-            st.toast('Started'); time.sleep(1); st.rerun()
+            try:
+                log = open(INTERFAZ / 'registro.txt', 'w', encoding='utf-8')
+                log.write(f'Started {datetime.now():%Y-%m-%d %H:%M:%S}\n'); log.flush()
+                kw = dict(creationflags=0x08000000) if sys.platform.startswith('win') else dict(start_new_session=True)
+                env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1', MPLBACKEND='Agg')
+                escribir_json(INTERFAZ / 'estado.json', dict(estado='en marcha', inicio=time.time(), nombre_paso='Starting…'))
+                p = subprocess.Popen([sys.executable, '-u', str(SCRIPTS / 'ejecutar_pipeline.py'), str(INTERFAZ / 'ajustes.json')],
+                                     stdout=log, stderr=subprocess.STDOUT, cwd=str(SCRIPTS), env=env, **kw)
+                escribir_json(INTERFAZ / 'proceso.json', dict(pid=p.pid, inicio=time.time()))
+            except Exception as e:
+                escribir_json(INTERFAZ / 'estado.json', {}, seguro=True)
+                mostrar_error(e, 'The pipeline could not be started')
+            else:
+                st.toast('Started'); time.sleep(1); st.rerun()
     if b2.button('⏸ Stop after this position', disabled=not activo, width='stretch'):
         (INTERFAZ / 'parar').write_text('stop'); st.toast('It will stop when the current position is finished.')
     if b3.button('⏹ Stop now', disabled=not activo, width='stretch'):
@@ -484,40 +606,96 @@ if PAGINA == '2 · Run':
         proc = leer_json(INTERFAZ / 'proceso.json', {}); e = leer_json(INTERFAZ / 'estado.json', {})
         if not e:
             st.caption('Not run yet from the interface.'); return
+        f = INTERFAZ / 'registro.txt'
+        try:
+            lineas = f.read_text(encoding='utf-8', errors='replace').splitlines() if f.exists() else []
+        except OSError:
+            lineas = []
+        ahora = time.time()
         en_marcha = e.get('estado') == 'en marcha' and vivo(proc.get('pid'))
-        if e.get('estado') == 'en marcha' and not en_marcha:
-            e['estado'] = 'error'; e['mensaje'] = 'The process ended unexpectedly (see the messages below).'
-        t = (e.get('fin') or time.time()) - e.get('inicio', time.time())
+        cerrado = e.get('estado') == 'en marcha' and not en_marcha       # the program ended without saying so
+        t = (e.get('fin') or ahora) - e.get('inicio', ahora)
+        dur = f'{int(t // 3600)} h {int(t % 3600 // 60)} min' if t >= 3600 else f'{int(t // 60)} min {int(t % 60)} s'
         if en_marcha:
             n, i = e.get('n') or 0, e.get('i') or 0
             txt = f"**{e.get('nombre_paso', '')}**" + ((f" — position {e.get('pos')} ({i + 1} of {n})" if e.get('pos')
                                                           else f' — {i} of {n}') if n else '')
-            st.progress(min(i / n, 1.0) if n else 0.0, text=f'{txt} · {int(t // 60)} min {int(t % 60)} s')
+            st.progress(min(i / n, 1.0) if n else 0.0, text=f'{txt} · {dur}')
+            quieto = ahora - e.get('actualizado', e.get('inicio', ahora))
+            latido = ahora - e.get('latido', e.get('actualizado', ahora))
+            if 'latido' in e and latido > 120:
+                st.warning(f'The program has given no sign of life for {latido / 60:.0f} min. If the computer went to '
+                           'sleep, it goes on when it wakes up. If it stays like this, press **Stop now** and then '
+                           '**Start**: the finished work is kept.')
+            elif quieto > 300:
+                st.info(f'Still on {e.get("nombre_paso", "this step")}' + (f', position {e["pos"]}' if e.get('pos') else '')
+                        + f', for {quieto / 60:.0f} min. Some positions take long (many channels or cells, a crowded '
+                        'position in the tracking); the program is alive. If it goes beyond ~30 min, you can press '
+                        '**Stop now** and leave this position out (Positions) to finish the others.')
         elif e.get('estado') == 'terminado':
-            st.success(f'Finished in {int(t // 60)} min {int(t % 60)} s. See **3 · Check alignment** and **4 · Results** (panel on the left).')
+            st.success(f'Finished in {dur}. See **3 · Check alignment** and **4 · Results** (panel on the left).')
+        elif e.get('estado') == 'terminado con errores':
+            st.warning(f'Finished in {dur}, but some positions or steps failed (table below). Everything else is done. '
+                       'Fix what the table says and press **Start** again: only what is missing is redone.')
         elif e.get('estado') == 'parado':
             st.warning('Stopped. Press Start to continue: the steps already done are skipped.')
-        elif e.get('estado') == 'error':
-            st.error('Stopped by an error: ' + str(e.get('mensaje', '')) + '. The messages below say where.')
-        f = INTERFAZ / 'registro.txt'
-        if f.exists():
-            lineas = f.read_text(encoding='utf-8', errors='replace').splitlines()
+        elif e.get('estado') == 'error' or cerrado:
+            if cerrado:
+                ult = next((m for m in (re.match(r'^(?:[\w.]+\.)?(\w+(?:Error|Exception|Exit)): (.*)$', x)
+                                        for x in reversed(lineas[-60:])) if m), None)
+                if ult:
+                    que, consejo = EP.explicar_texto(ult.group(1), ult.group(2))
+                else:
+                    que = 'The program closed unexpectedly, without an error message.'
+                    consejo = ('This usually means the computer ran out of memory (the system closes the program '
+                               'without warning) or the program was closed from outside. Close other programs and press '
+                               '**Start**: finished work is kept. If it happens again at the same position, leave it out.')
+                donde = e.get('nombre_paso', '') + (f', position {e["pos"]}' if e.get('pos') else '')
+                if donde:
+                    que += f' (it was at: {donde})'
+            else:
+                que, consejo = e.get('mensaje', ''), e.get('consejo', '')
+            st.error(f'**Stopped:** {que}' + (f'\n\n**What to do:** {consejo}' if consejo else ''))
+        errores = [x for x in e.get('errores', []) if not x.get('grave')]
+        if errores:
+            st.write(f'**Problems** ({len(errores)}): the run went on with the other positions.')
+            grupos = {}                                  # the same problem in several positions: shown once
+            for x in errores:
+                clave = (x.get('nombre_paso', x.get('paso', '')), x.get('tipo', ''), x.get('consejo', ''))
+                grupos.setdefault(clave, []).append(x)
+            for (paso_, _, consejo), xs in list(grupos.items())[:20]:
+                pos_ = [x['pos'] for x in xs if x.get('pos')]
+                with st.container(border=True):
+                    st.markdown(f'**{paso_}**' + (f' · position{"s" if len(pos_) > 1 else ""} {", ".join(pos_)}' if pos_ else '')
+                                + f'  \n{xs[0].get("que", "")}' + (f' *(and {len(xs) - 1} more like this)*' if len(xs) > 1 else '')
+                                + (f'  \n**What to do:** {consejo}' if consejo else ''))
+        for a in e.get('avisos', []):
+            st.caption('⚠️ ' + a)
+        with st.expander('Messages of the program', expanded=en_marcha):
             st.code('\n'.join(lineas[-30:]) or ' ', language=None)
             if len(lineas) > 30:
-                st.caption(f'Last 30 of {len(lineas)} lines; all in Stacks/interfaz/registro.txt')
+                st.caption(f'Last 30 of {len(lineas)} lines; all of them in Stacks/interfaz/registro.txt')
         if not en_marcha and st.session_state.get('estaba_en_marcha'):
             st.session_state.estaba_en_marcha = False; st.rerun()
         st.session_state.estaba_en_marcha = en_marcha
     progreso()
 
 # ---------------------------------------------------------------------------------------------- 3. alignment
-if PAGINA == '3 · Check alignment':
+def pagina_alineado():
     st.header('Check the alignment')
     fr = STACKS / 'resumen_stacks.csv'
     if not fr.exists():
         st.info('Run step 1 first.')
     else:
-        r = pd.read_csv(fr, dtype={'pos': str})
+        try:
+            r = pd.read_csv(fr, dtype={'pos': str})
+            if not {'pos', 'slices', 'calidad_min'} <= set(r.columns):
+                raise ValueError('columns missing')
+        except Exception:
+            st.error('The file Stacks/resumen_stacks.csv is damaged (was it opened and saved in Excel?).')
+            st.write('Move it out of the Stacks folder and run step 1 again (2 · Run) with "Redo the steps even if they '
+                     'were already done" ticked: it is written again.')
+            return
         cols = [c for c in ['pos', 'slices', 'calidad_min', 'residuo_max_px', 'giro_max', 'dx_min', 'dx_max', 'dy_min',
                             'dy_max', 'slices_revisar'] if c in r]
         t = r[cols].rename(columns={'calidad_min': 'min. quality', 'residuo_max_px': 'max. residual (px)',
@@ -545,23 +723,24 @@ if PAGINA == '3 · Check alignment':
             else:
                 st.success(f'All the frames of position {pos_a} align well. You can still look at any of them below.')
             ref = int(r.loc[r.pos == pos_a, 'slice_referencia'].iloc[0]) if 'slice_referencia' in r else 1
-            mt = stk.stat().st_mtime
             ver = st.multiselect('Frames to look at', g.slice.tolist(), default=mal.slice.tolist()[:6], key=f'ver_{pos_a}')
             desc = leer_descartadas(STACKS); nuevo_desc = dict(desc)
             cols = st.columns(3)
-            cols[0].image(miniatura(str(stk), mt, 420, ref - 1), caption=f'reference frame {ref}')
+            ver_miniatura(cols[0], stk, 420, f'reference frame {ref}', ref - 1)
             for k, s in enumerate(ver):
                 x = g[g.slice == s].iloc[0]
                 col = cols[(k + 1) % 3]
-                col.image(miniatura(str(stk), mt, 420, int(s) - 1),
-                          caption=f'frame {s} · {x.hora} · quality {x.calidad:.2f}'
-                                  + (f' · residual {x.residuo_px:.0f} px' if 'residuo_px' in x else ''))
+                ver_miniatura(col, stk, 420, f'frame {s} · {x.hora} · quality {x.calidad:.2f}'
+                              + (f' · residual {x.residuo_px:.0f} px' if 'residuo_px' in x else ''), int(s) - 1)
                 fuera = col.checkbox('Leave out this image', value=x.archivo_BF in desc, key=f'ali_{x.archivo_BF}')
                 for a in [x.archivo_BF] + fluorescencias_de(x):
                     if fuera: nuevo_desc.setdefault(a, 'badly aligned (chosen in the interface)')
                     else: nuevo_desc.pop(a, None)
             if nuevo_desc != desc and st.button('Save the images to leave out', type='primary', key='guardar_ali'):
-                red = guardar_descartadas(STACKS, nuevo_desc)
+                try:
+                    red = guardar_descartadas(STACKS, nuevo_desc)
+                except Exception as e:
+                    mostrar_error(e, 'Could not save the list of images to leave out'); return
                 st.success('Saved. ' + (f'Run step 1 again (2 · Run): positions {", ".join(red)} will be redone, '
                                         'and the following steps after them.' if red else ''))
                 st.rerun()
@@ -571,7 +750,7 @@ if PAGINA == '3 · Check alignment':
                 st.dataframe(g[show], width='stretch', hide_index=True)
 
 # ---------------------------------------------------------------------------------------------- 4. results
-if PAGINA == '4 · Results':
+def pagina_resultados():
     st.header('Results')
     BF = {p.name.split('-')[0]: p for p in sorted(STACKS.glob('*-BF.tif'))}
     hechos = {p: r for p, r in BF.items() if (CANALES / f"{r.stem.replace('-BF', '')}_canales_BF_linaje_ciclos.csv").exists()}
@@ -625,9 +804,9 @@ if PAGINA == '4 · Results':
         if lt.exists():
             n = n_paginas(lt)
             fr_sel = st.slider('Frame', 1, n, max(1, n // 2), key=f'foto_{pos_r}')
-            st.image(miniatura(str(lt), lt.stat().st_mtime, 1200, fr_sel - 1, rgb=True),
-                     caption=f'{lt.name} — frame {fr_sel} of {n}. Each cell is a coloured [ ] with its number; dotted: '
-                             'the network did not see it and the tracking filled it in; dashed: it reaches the exit.')
+            ver_miniatura(st, lt, 1200, f'{lt.name} — frame {fr_sel} of {n}. Each cell is a coloured [ ] with its number; '
+                          'dotted: the network did not see it and the tracking filled it in; dashed: it reaches the exit.',
+                          fr_sel - 1, rgb=True)
             c1, c2 = st.columns(2)
             if c1.button('Open this stack (Fiji, with Bio-Formats)', key='abrir_lin'):
                 abrir(lt)
@@ -640,7 +819,7 @@ if PAGINA == '4 · Results':
                 st.image(str(png), width='stretch')
 
 # ---------------------------------------------------------------------------------------------- help
-if PAGINA == 'Help':
+def pagina_ayuda():
     st.header('How to use it')
     st.markdown('''
 1. **Choose the folder** with the images of one experiment (panel on the left). The images must be named
@@ -661,6 +840,16 @@ with your boxes.
 **Where everything goes**: `Stacks/` next to the images folder (see `docs/outputs.md` for every file and column).
 The images themselves are never modified.
 
-**If something fails**: the messages of the last run are in `Stacks/interfaz/registro.txt`.
+**If something fails**: an error in one position does not stop the others; **2 · Run** shows a table with what
+happened and what to do. Fix it and press Start again: only what is missing is redone. The full messages of the
+last run are in `Stacks/interfaz/registro.txt` (send that file if you need help). See also `docs/gui.md`.
 ''')
     st.caption(f'Programs: {SCRIPTS}')
+
+
+PAGINA_FUNCION = {'1 · Images': pagina_imagenes, '2 · Run': pagina_ejecutar, '3 · Check alignment': pagina_alineado,
+                  '4 · Results': pagina_resultados, 'Help': pagina_ayuda}
+try:
+    PAGINA_FUNCION[PAGINA]()
+except Exception as e:  # noqa: BLE001  (st.stop / st.rerun are not Exceptions and pass through)
+    mostrar_error(e, 'This page could not be shown')
