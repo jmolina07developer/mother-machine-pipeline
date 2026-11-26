@@ -136,6 +136,12 @@ def excel_madres(stack_bf, salida=None, canales=None):
     fotos = list(range(1, T + 1))
     horas = _horas(ruta, base, canales, T)
     malas = _malas(canales, base)
+    fx = canales.parent / 'canales_excluidos.csv'            # optional: imagen, canal[, motivo]
+    if fx.exists():
+        ex = pd.read_csv(fx, dtype={'imagen': str})
+        excluidos = set(ex.canal[ex.imagen == base].astype(int))
+    else:
+        excluidos = set()
 
     wb = Workbook(); ws = wb.active; ws.title = base[:31]
     fill = {k: PatternFill('solid', start_color=v, end_color=v) for k, v in
@@ -150,6 +156,7 @@ def excel_madres(stack_bf, salida=None, canales=None):
     for _, g in geo.sort_values('canal').iterrows():
         c = int(g.canal)
         if bool(g.get('al_borde', False)): continue
+        if c in excluidos: continue                       # channels left out by hand or for quality (Stacks/canales_excluidos.csv)
         mal = set(malas.foto[(malas.canal == c) | (malas.canal == 0)].astype(int)) if len(malas) else set()
         M, H = madres_canal(F[F.canal == c], C[C.canal == c], fotos)
         ws.cell(fila, 1, c).font = negrita
