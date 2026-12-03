@@ -947,9 +947,10 @@ def _cruces(T, var, x):
                 n, m = dat; elegidos.append((vi, N[n]['k'], N[m]['k'], N[n]['a'], N[m]['a'], N[m]['b']))
             else:
                 n, m1, m2 = dat
+                # each daughter is its own link: with a delayed division (one daughter in k+1, the other in
+                # k+2) both must be checked, each against the links between its own pair of frames
                 elegidos.append((vi, N[n]['k'], N[m1]['k'], N[n]['a'], N[m1]['a'], N[m1]['b']))
-                if N[m2]['k'] == N[m1]['k']:
-                    elegidos.append((vi, N[n]['k'], N[m2]['k'], N[n]['a'], N[m2]['a'], N[m2]['b']))
+                elegidos.append((vi, N[n]['k'], N[m2]['k'], N[n]['a'], N[m2]['a'], N[m2]['b']))
     out = []
     for i in range(len(elegidos)):
         for j in range(i + 1, len(elegidos)):
